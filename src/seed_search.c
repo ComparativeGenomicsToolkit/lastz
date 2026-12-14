@@ -287,14 +287,26 @@ static char* display_sequence_character (seq* _seq, u8 ch);
 //
 //----------
 
+// word_has_matches is true if a packed word occurs in sequence 1, and
+// head_has_matches is the same test made on the word's position table entry
+// when the caller has already read it;  testing before calling
+// find_table_matches saves a function call for each word that doesn't occur.
+// When debugSearchPos2 is defined both are always true, so that
+// find_table_matches can report words with no hits.
+
 #ifndef debugSearchPos2
 #define debugSearchPos2_1 ;
 #define debugSearchPos2_2 ;
 #define debugSearchPos2_3 ;
 #define debugSearchPos2_4 ;
+#define word_has_matches(packed) (pt->last[packed] != 0)
+#define head_has_matches(head)   (((head) != 0) && ((head) != noPreviousPos))
 #endif // not debugSearchPos2
 
 #ifdef debugSearchPos2
+
+#define word_has_matches(packed) true
+#define head_has_matches(head)   true
 
 #define debugSearchPos2_1                                                     \
 	if (pos2 == debugSearchPos2)                                              \
@@ -461,6 +473,14 @@ void free_seed_hit_search (void) { free_diag_hash (); }
 //				const u8* const	qStop  = seq2->v + end;
 //				const u8* 		q;
 
+// maxWordHeads is the number of position table entries private_hit_search
+// keeps for one word of sequence 2:  the word itself and its variants with one
+// transition.  The default seed with one transition has 13 of these;  if a
+// seed has more, find_table_matches is called for the extra ones without
+// testing them first (it makes the same test itself).
+
+#define maxWordHeads 20
+
 static u64 private_hit_search (void)
 	{
 	int		seedLength;
@@ -474,6 +494,8 @@ static u64 private_hit_search (void)
 	unspos	pos2;
 	u32*	f1, *f2;
 	u64		basesHit = 0;
+	unspos	heads[maxWordHeads];
+	int		numHeads, h;
 	s32		wwNext;
 	u32		packedNext, probe;
 	u32*	f;
@@ -551,36 +573,42 @@ static u64 private_hit_search (void)
 			// chain of hits, ask for what the first hit will need:  the link
 			// to the next position in the chain, and sequence 1 where the hit
 			// ends;  most chains have only one position, so this is the
-			// prefetch that matters most
+			// prefetch that matters most;  the entries are kept in heads[], so
+			// that the tests below don't have to read the table again
 
 			adjStart = pt->adjStart;
 			step     = pt->step;
 			v1       = seq1->v;
 			probe    = packed;
+			numHeads = 0;
 			for (f=hitSeed->transFlips ; ; f++)
 				{
 				head = pt->last[probe];
+				heads[numHeads++] = head;
 				if ((head != 0) && (head != noPreviousPos))
 					{
 					prefetch_for_read (&pt->prev[head]);
 					prefetch_for_read (v1 + adjStart + step*head);
 					}
-				if ((hitSeed->withTrans < 1) || (*f == 0)) break;
+				if ((hitSeed->withTrans < 1) || (*f == 0)
+				 || (numHeads >= maxWordHeads)) break;
 				probe = packed ^ (*f);
 				}
 
 			debugSearchPos2_1;
-			basesHit += find_table_matches (packed, pos2);
+			if (head_has_matches (heads[0]))
+				basesHit += find_table_matches (packed, pos2);
 
 			// generate seed hits for all seed matches with 1 or 2 transitions
 
 			if (hitSeed->withTrans == 1)
 				{
-				for (f1=hitSeed->transFlips ; *f1!=0 ; f1++)
+				for (f1=hitSeed->transFlips,h=1 ; *f1!=0 ; f1++,h++)
 					{
 					packedTrans = packed ^ (*f1);
 					debugSearchPos2_2;
-					basesHit += find_table_matches (packedTrans, pos2);
+					if ((h >= numHeads) || head_has_matches (heads[h]))
+						basesHit += find_table_matches (packedTrans, pos2);
 					}
 				}
 			else if (hitSeed->withTrans >= 2)
@@ -589,12 +617,14 @@ static u64 private_hit_search (void)
 					{
 					packedTrans = packed ^ (*f1);
 					debugSearchPos2_3;
-					basesHit += find_table_matches (packedTrans, pos2);
+					if (word_has_matches (packedTrans))
+						basesHit += find_table_matches (packedTrans, pos2);
 					for (f2=f1+1 ; *f2!=0 ; f2++)
 						{
 						packedTrans = packed ^ (*f1) ^ (*f2);
 						debugSearchPos2_4;
-						basesHit += find_table_matches (packedTrans, pos2);
+						if (word_has_matches (packedTrans))
+							basesHit += find_table_matches (packedTrans, pos2);
 						}
 					}
 				}
