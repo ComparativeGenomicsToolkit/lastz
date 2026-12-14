@@ -2974,6 +2974,22 @@ static void lop_final_indels
 //		implement without branching.  Whether C can be improved is left as a
 //		branch;  when it can, most of the work for the cell is skipped.
 //
+// (17)	The boundary rule of note (12) applies only when trimToPeak is false,
+//		and then only to cells in the last row (row==M) or the last column
+//		(col==N).  trimToPeak doesn't change during the call, and row doesn't
+//		change during a row, so the three tests can be folded into one
+//		comparison, col>=boundaryThresh, with boundaryThresh set once per row:
+//		colStop if trimToPeak is true (col never reaches it, so the rule
+//		never applies), 0 in the last row (it applies in every column), and N
+//		otherwise (col never exceeds N, so col>=N means col==N).
+//
+//		Which form is faster depends on the compiler.  Measured on the same
+//		alignments, clang executes about 4.5% more instructions with the
+//		three tests than with the folded one, and gcc (with or without
+//		profile-guided optimization) runs 3 to 6% slower with the folded one.
+//		So the folded form is used only when compiling with clang.  Both forms
+//		test exactly the same condition.
+//
 //----------
 
 //=== macros for ydrop_one_sided_align ===
@@ -3440,6 +3456,10 @@ static score ydrop_one_sided_align
 	sgnpos		NN;					// truncated right side bound, current row
 	unspos		npCol;				// last non-pruned cell in current row
 	unspos		colStop;			// right bound of column loop (see note (15))
+#ifdef __clang__
+	unspos		boundaryThresh;		// col>=boundaryThresh <=> the boundary rule
+									// .. applies to this cell (see note (17))
+#endif // __clang__
 	unspos		end1, end2;			// end of optimal alignment
 	int			endIsBoundary;		// true => report boundaryScore instead of
 									//         .. bestScore
@@ -3698,6 +3718,12 @@ static score ydrop_one_sided_align
 
 		colStop = (RY < N+1)? RY : N+1;	// (see note (15))
 
+#ifdef __clang__
+		if      (trimToPeak) boundaryThresh = colStop;	// (see note (17))
+		else if (row == M)   boundaryThresh = 0;
+		else                 boundaryThresh = N;
+#endif // __clang__
+
 		i = negInf;			// 'set' I[row][col]
 		c = negInf;			// propose C[row][col]
 
@@ -3771,9 +3797,14 @@ static score ydrop_one_sided_align
 					end1 = row;  end2 = col;  endIsBoundary = false;
 					snoopAlgorithm_5A;
 					}
+#ifdef __clang__
+				if ((col >= boundaryThresh)		// (see note (17))
+				      && (c >= boundaryScore))
+#else
 				if ((!trimToPeak)
 				      && (c >= boundaryScore)
 				      && ((row == M) || (col == N)))
+#endif // __clang__
 					{ boundaryScore = c;  end1 = row;  end2 = col;  endIsBoundary = true; }
 
 				cOpen = c - gapOE;
