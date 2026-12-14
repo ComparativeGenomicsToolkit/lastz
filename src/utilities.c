@@ -24,10 +24,55 @@
 #include <stdarg.h>				// standard C variable arg list stuff
 #include <limits.h>				// standard C value limit stuff
 #include <errno.h>				// standard C error number stuff
+#include <stdint.h>				// standard C fixed-width integer stuff
 #include "build_options.h"		// build options
+#if (defined __linux__)
+#include <sys/mman.h>			// madvise
+#endif // __linux__
 
 #define  utilities_owner		// (make this the owner of its globals)
 #include "utilities.h"			// interface to this module
+
+//----------
+//
+// advise_huge_pages--
+//	Tell the kernel that a large block of memory would be better backed by
+//	huge pages.
+//
+// The seed position table and the sequences are the largest blocks lastz
+// allocates, and the seed search reads them at essentially random offsets.
+// With ordinary 4 KB pages nearly every one of those reads also misses the
+// TLB, and has to wait for a page table walk;  a 2 MB page covers 512 times
+// as much memory per TLB entry.  On Linux, when transparent huge pages are
+// set to "madvise" (a common default), the kernel only uses huge pages for
+// memory that has been marked with MADV_HUGEPAGE.
+//
+// This is only advice.  If huge pages are disabled or unavailable, nothing
+// changes, and on other systems this does nothing at all.  Small blocks are
+// skipped, as are the partial huge pages at either end of a block, which may
+// be shared with other allocations.
+//
+//----------
+
+#define hugePageBytes   ((uintptr_t) 2*1024*1024)
+#define minAdviseBytes  ((size_t) 16*1024*1024)
+
+static void advise_huge_pages
+   (void*	p,
+	size_t	size)
+	{
+#if ((defined __linux__) && (defined MADV_HUGEPAGE))
+	uintptr_t	lo, hi;
+
+	if (size < minAdviseBytes) return;
+
+	lo = (((uintptr_t) p) + hugePageBytes-1) & ~(hugePageBytes-1);
+	hi = (((uintptr_t) p) + size)            & ~(hugePageBytes-1);
+	if (hi > lo) (void) madvise ((void*) lo, (size_t) (hi-lo), MADV_HUGEPAGE);
+#else
+	(void) p;  (void) size;
+#endif // __linux__ && MADV_HUGEPAGE
+	}
 
 //----------
 //
@@ -255,6 +300,7 @@ void* malloc_or_die
 			          ucommatize(size), id);
 		}
 
+	advise_huge_pages (p, size);
 	reportAlloc (id, p, size);
 
 	return p;
@@ -314,6 +360,7 @@ void* realloc_or_die
 			          ucommatize(size), id);
 		}
 
+	advise_huge_pages (p, size);
 	reportRealloc (id, _p, p, size);
 
 	return p;
