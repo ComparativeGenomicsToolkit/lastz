@@ -287,14 +287,26 @@ static char* display_sequence_character (seq* _seq, u8 ch);
 //
 //----------
 
+// word_has_matches is true if a packed word occurs in sequence 1, and
+// head_has_matches is the same test made on the word's position table entry
+// when the caller has already read it;  testing before calling
+// find_table_matches saves a function call for each word that doesn't occur.
+// When debugSearchPos2 is defined both are always true, so that
+// find_table_matches can report words with no hits.
+
 #ifndef debugSearchPos2
 #define debugSearchPos2_1 ;
 #define debugSearchPos2_2 ;
 #define debugSearchPos2_3 ;
 #define debugSearchPos2_4 ;
+#define word_has_matches(packed) (pt->last[packed] != 0)
+#define head_has_matches(head)   (((head) != 0) && ((head) != noPreviousPos))
 #endif // not debugSearchPos2
 
 #ifdef debugSearchPos2
+
+#define word_has_matches(packed) true
+#define head_has_matches(head)   true
 
 #define debugSearchPos2_1                                                     \
 	if (pos2 == debugSearchPos2)                                              \
@@ -312,8 +324,8 @@ static char* display_sequence_character (seq* _seq, u8 ch);
 				seed_packed_to_string (hitSeed, packedTrans), pos2);
 
 #define debugSearchPos2_4                                                     \
-	if (pos2 == debugSearchPos2)
-		printf ("checking %s at seq 2 pos " unsposFmt " (two transitions)\n",
+	if (pos2 == debugSearchPos2)                                              \
+		printf ("checking %s at seq 2 pos " unsposFmt " (two transitions)\n", \
 				seed_packed_to_string (hitSeed, packedTrans), pos2);
 
 #endif // debugSearchPos2
@@ -461,15 +473,13 @@ void free_seed_hit_search (void) { free_diag_hash (); }
 //				const u8* const	qStop  = seq2->v + end;
 //				const u8* 		q;
 
-static inline int pf_head_occupied (const unspos* heads, int n, int k)
-	{
-	if (k >= n) return true;					// (not cached => assume occupied)
-	return ((heads[k] != 0) && (heads[k] != noPreviousPos));
-	}
+// maxWordHeads is the number of position table entries private_hit_search
+// keeps for one word of sequence 2:  the word itself and its variants with one
+// transition.  The default seed with one transition has 13 of these;  if a
+// seed has more, find_table_matches is called for the extra ones without
+// testing them first (it makes the same test itself).
 
-// (speed) how many probes' chain heads we cache per query position;  a 12of19
-// .. seed with one transition makes 13 probes
-#define maxPfHeads 20
+#define maxWordHeads 20
 
 static u64 private_hit_search (void)
 	{
@@ -484,17 +494,15 @@ static u64 private_hit_search (void)
 	unspos	pos2;
 	u32*	f1, *f2;
 	u64		basesHit = 0;
-	// (speed) pt->last[] for this query position's probes, filled by the
-	// .. prefetch loop below and consumed instead of being read a second time
-	// .. inside find_table_matches.  Entries 0..pfHeadsN-1 are valid;  beyond
-	// .. that pfHeadOccupied() reports occupied so the call still happens.
-	unspos	pfHead[maxPfHeads];
-	int		pfHeadsN = 0, pfIx = 0;
-	// nota bene: this is deliberately NOT a macro.  As a macro taking (++pfIx) it
-	// .. evaluated its argument up to three times, silently skipping live probes;
-	// .. the unmasked and --self gate cases caught it, the soft-masked ones did not.
-#define pfHeadOccupied(k) pf_head_occupied (pfHead, pfHeadsN, (k))
-
+	unspos	heads[maxWordHeads];
+	int		numHeads, h;
+	s32		wwNext;
+	u32		packedNext, probe;
+	u32*	f;
+	unspos	head;
+	unspos	adjStart;
+	u32		step;
+	const u8* v1;
 #if ((defined collect_stats) && (defined maxHitsPerColumn))
 	u64		prevRawHits, hitsInColumn;
 #endif // collect_stats && maxHitsPerColumn
@@ -539,76 +547,67 @@ static u64 private_hit_search (void)
 #if ((defined collect_stats) && (defined maxHitsPerColumn))
 			prevRawHits = seedSearchStats.rawSeedHits;
 #endif // collect_stats && maxHitsPerColumn
-			// (speed) prefetch the table probes for the NEXT query position while
-			// .. we do the work for this one.  pt->last[] is much larger than L3
-			// .. so every probe is a cold miss;  a full position of lead time is
-			// .. enough for them to land.  Purely a prefetch: the word is
-			// .. recomputed normally on the next iteration, nothing is carried.
+
+			// ask for the position table entries for the next word (and for
+			// its transition variants), so that they are on their way from
+			// memory while we process this word;  the table is usually much
+			// larger than the cache, and successive words land all over it,
+			// so otherwise nearly every lookup would wait for memory
+
 			if (q+1 < qStop)
 				{
-				s32 wwNext = upperCharToBits[q[1]];
+				wwNext = upperCharToBits[q[1]];
 				if (wwNext >= 0)
 					{
-					u32  pkNext = apply_seed (hitSeed, (w << 2) | wwNext);
-					u32* pf;
-					__builtin_prefetch (&pt->last[pkNext], 0, 3);
+					packedNext = apply_seed (hitSeed, (w << 2) | wwNext);
+					prefetch_for_read (&pt->last[packedNext]);
 					if (hitSeed->withTrans >= 1)
-						for (pf=hitSeed->transFlips ; *pf!=0 ; pf++)
-							__builtin_prefetch (&pt->last[pkNext ^ (*pf)], 0, 3);
+						for (f=hitSeed->transFlips ; *f!=0 ; f++)
+							prefetch_for_read (&pt->last[packedNext ^ (*f)]);
 					}
 				}
 
-			// (speed) resolve the chain heads now, while the last[] lines just
-			// .. prefetched are still warm, and start the two cold loads that
-			// .. follow each head:  prev[head] (the chain link, 18% of runtime)
-			// .. and the sequence-1 bytes the x-drop extension will read.  Most
-			// .. of the 13 probes are empty, so this costs little.  Read-only:
-			// .. processing order is untouched.
-			pfIx = 0;
-			{
-			u32*      pfF;
-			u32       pfW = packed;
-			unspos    pfAdj  = pt->adjStart;
-			u32       pfStep = pt->step;
-			const u8* pfSeq  = seq1->v;
-			int       pfN    = 0;
-			for (pfF=hitSeed->transFlips ; ; pfF++)
+			// read this word's position table entries (and those of its
+			// variants with one transition), which were asked for while we
+			// processed the previous word, and for each one that starts a
+			// chain of hits, ask for what the first hit will need:  the link
+			// to the next position in the chain, and sequence 1 where the hit
+			// ends;  most chains have only one position, so this is the
+			// prefetch that matters most;  the entries are kept in heads[], so
+			// that the tests below don't have to read the table again
+
+			adjStart = pt->adjStart;
+			step     = pt->step;
+			v1       = seq1->v;
+			probe    = packed;
+			numHeads = 0;
+			for (f=hitSeed->transFlips ; ; f++)
 				{
-				unspos h = pt->last[pfW];
-				pfHead[pfN] = h;
-				if ((h != 0) && (h != noPreviousPos))
+				head = pt->last[probe];
+				heads[numHeads++] = head;
+				if ((head != 0) && (head != noPreviousPos))
 					{
-					__builtin_prefetch (&pt->prev[h], 0, 3);
-					__builtin_prefetch (pfSeq + pfAdj + pfStep*h, 0, 3);
+					prefetch_for_read (&pt->prev[head]);
+					prefetch_for_read (v1 + adjStart + step*head);
 					}
-				if ((hitSeed->withTrans < 1) || (*pfF == 0)
-				 || (++pfN >= maxPfHeads)) break;
-				pfW = packed ^ (*pfF);
+				if ((hitSeed->withTrans < 1) || (*f == 0)
+				 || (numHeads >= maxWordHeads)) break;
+				probe = packed ^ (*f);
 				}
-			pfHeadsN = pfN + 1;
-			}
 
 			debugSearchPos2_1;
-			// (speed) the head loaded above already says whether this word occurs in
-			// .. the target at all;  ~80% of probes are empty at --step=5 and ~59% at
-			// .. --step=2, and skipping those avoids the call and a second read of
-			// .. pt->last[].  This is the first place a value read from pt->last[] is
-			// .. USED rather than only prefetched, so it relies on the table being
-			// .. stable across (*processor)() calls -- it is:  add_word writes it at
-			// .. build time, limit_position_table before the search, and
-			// .. mask_seed_position_table only from finish_one_strand afterwards.
-			if (pfHeadOccupied (0))
+			if (head_has_matches (heads[0]))
 				basesHit += find_table_matches (packed, pos2);
 
 			// generate seed hits for all seed matches with 1 or 2 transitions
 
 			if (hitSeed->withTrans == 1)
 				{
-				for (f1=hitSeed->transFlips ; *f1!=0 ; f1++)
+				for (f1=hitSeed->transFlips,h=1 ; *f1!=0 ; f1++,h++)
 					{
 					packedTrans = packed ^ (*f1);
 					debugSearchPos2_2;
-					if (pfHeadOccupied (++pfIx))
+					if ((h >= numHeads) || head_has_matches (heads[h]))
 						basesHit += find_table_matches (packedTrans, pos2);
 					}
 				}
@@ -618,12 +617,14 @@ static u64 private_hit_search (void)
 					{
 					packedTrans = packed ^ (*f1);
 					debugSearchPos2_3;
-					basesHit += find_table_matches (packedTrans, pos2);
+					if (word_has_matches (packedTrans))
+						basesHit += find_table_matches (packedTrans, pos2);
 					for (f2=f1+1 ; *f2!=0 ; f2++)
 						{
 						packedTrans = packed ^ (*f1) ^ (*f2);
 						debugSearchPos2_4;
-						basesHit += find_table_matches (packedTrans, pos2);
+						if (word_has_matches (packedTrans))
+							basesHit += find_table_matches (packedTrans, pos2);
 						}
 					}
 				}
@@ -653,8 +654,6 @@ static u64 private_hit_search (void)
 	return basesHit;
 	}
 
-
-#undef pfHeadOccupied
 
 // private_hit_search_halfweight-- seed requires one bit per unpacked bp
 
@@ -896,11 +895,15 @@ static u64 find_table_matches
 	u32		seedLength, len1;
 	unspos	adjStart = pt->adjStart;
 	u32		step     = pt->step;
-	unspos	pos, pos1;
+	unspos	pos, pos1, nextPos;
 	u64		basesHit = 0;
-	const unspos*	prevTable = pt->prev;
-	const u8*		s1v       = seq1->v;
-	unspos			nextPos;
+	const unspos*	prev = pt->prev;
+	const u8*		v1   = seq1->v;
+	const u8*		nextHit;
+
+	// (prev and v1 are copies of pt->prev and seq1->v;  the hit processor is
+	// called through a pointer, so the compiler can't tell that it leaves pt
+	// and seq1 alone, and would otherwise read them again after every hit)
 
 	seedLength = (unsigned) hitSeed->length;
 	len1       = seedLength-1;
@@ -916,29 +919,26 @@ static u64 find_table_matches
 
 	for (pos=pt->last[packed2] ; pos!=noPreviousPos ; pos=nextPos)
 		{
-		// (speed) this load is the chain link for the *next* iteration and the
-		// .. address of the sequence bytes to prefetch, so we need it here
-		// .. anyway;  consuming it in the loop increment as well stops gcc
-		// .. re-reading pt->prev[pos] -- and re-loading the pt global to find
-		// .. pt->prev -- after the indirect (*processor)() call, which it
-		// .. cannot prove leaves the table alone.  Safe on the same invariant
-		// .. the prefetch already relies on: the position table is not
-		// .. modified during a search.
-		nextPos = prevTable[pos];
+		// read the link to the next position in the chain now, rather than
+		// after processing this hit, and ask for what the next hit will need,
+		// so that it can arrive from memory while we process this one;  the
+		// table isn't modified during a search, so the link is the same
+		// whenever we read it
+
+		nextPos = prev[pos];
 		pos1    = adjStart + step*pos;
 		if (nextPos != noPreviousPos)
 			{
-			const u8* nxt = s1v + adjStart + ((unspos) step) * nextPos;
-			__builtin_prefetch (nxt,      0, 3);
-			__builtin_prefetch (nxt - 64, 0, 3);
-			// (speed) reach one link further down the chain.  At --step=1 the
-			// .. position table is five times denser than at --step=5, chains are
-			// .. correspondingly longer, and prev[] is 79% of this function's
-			// .. time on human/mouse.  Issuing the second link's load here puts
-			// .. it in flight during the processor call as well;  its address
-			// .. depends on the first, so the two serialise against each other
-			// .. but both overlap the extension work.
-			__builtin_prefetch (&prevTable[nextPos], 0, 3);
+			// the hit processor reads sequence 1 on both sides of where the
+			// hit ends, so we ask for the cache line before that point as
+			// well as the one holding it;  we also ask for the link after
+			// next, which we'll read at the start of the next step (its
+			// address depends on this one, so it can't be asked for sooner)
+
+			nextHit = v1 + adjStart + ((unspos) step) * nextPos;
+			prefetch_for_read (nextHit);
+			prefetch_for_read ((const u8*) ((size_t) nextHit - cacheLineBytes));
+			prefetch_for_read (&prev[nextPos]);
 			}
 
 #ifdef debugSearchPos2
@@ -2650,7 +2650,7 @@ static score xdrop_extend_seed_hit
 	unspos			oldDiagEnd, extent;
 	u32				hDiag;
 	u8*				s1, *s2, *stop, *leftStart, *rightStop, *rightBlock;
-	score			similarity, runScore, leftScore, rightScore;
+	score			similarity, runScore, leftScore, rightScore, dropScore;
 	int				adjustScore;
 #ifdef debugDiag
 	unspos			start2 = pos2 - length;
@@ -2728,19 +2728,12 @@ static score xdrop_extend_seed_hit
 	leftStart = s1;
 	runScore  = leftScore = 0;
 
-	// (speed) `floor` is leftScore-xDrop maintained incrementally, so the loop
-	// .. test is a bare compare instead of a subtract and compare.
-	// .. The running-maximum update below is deliberately left as a branch.
-	// .. Writing it as selects does get gcc to emit cmovs -- as a branch it
-	// .. emits none, and jumps to an out-of-line fixup that spills leftStart to
-	// .. the stack on every new maximum -- but that was measured SLOWER,
-	// .. 25.9s vs 24.6s on warty x palmate.  A new maximum is rare once the
-	// .. extension starts falling, so the branch predicts well, while the cmov
-	// .. puts the update on the dependency chain of every iteration.
-	{
-	score	floor = -xDrop;
+	// (dropScore is leftScore-xDrop, updated whenever leftScore changes, so
+	// that the loop test doesn't have to subtract for every base;  the same
+	// goes for rightScore in the extension to the right, below)
 
-	while ((s1 > stop) && (runScore >= floor))
+	dropScore = -xDrop;
+	while ((s1 > stop) && (runScore >= dropScore))
 		{
 		snoopXDrop_Left;
 		runScore += scoring->sub[*(--s1)][*(--s2)];
@@ -2748,10 +2741,9 @@ static score xdrop_extend_seed_hit
 			{
 			leftStart = s1;
 			leftScore = runScore;
-			floor     = runScore - xDrop;
+			dropScore = runScore - xDrop;
 			}
 		}
-	}
 
 	// adjust length if the extension is shorter than the hit
 
@@ -2803,10 +2795,8 @@ static score xdrop_extend_seed_hit
 	rightStop = s1;
 	runScore = rightScore = 0;
 
-	{
-	score	floor = -xDrop;
-
-	while ((s1 < stop) && (runScore >= floor))
+	dropScore = -xDrop;
+	while ((s1 < stop) && (runScore >= dropScore))
 		{
 		snoopXDrop_Right;
 		runScore += scoring->sub[*(s1++)][*(s2++)];
@@ -2814,10 +2804,9 @@ static score xdrop_extend_seed_hit
 			{
 			rightStop  = s1;
 			rightScore = runScore;
-			floor      = runScore - xDrop;
+			dropScore  = runScore - xDrop;
 			}
 		}
-	}
 	rightBlock = s1;
 
 	// adjust length if the extension is shorter than the hit

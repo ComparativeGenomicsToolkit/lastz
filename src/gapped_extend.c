@@ -2960,19 +2960,35 @@ static void lop_final_indels
 //			  yes     yes  | -R  -L  | -R+1 -L-1 |
 //			---------------+---------+-----------+
 //
-// (15)	The column loop's bound.  b is initialized to B+col+1 and is advanced
-//		exactly once per pass -- in the loop tail, or inside prune -- while col
-//		is advanced exactly once per pass by the loop header.  So (b-B)==col+1
-//		is a loop invariant, and BLASTZ's second bound (unspos)(b-B)<=N+1 is
-//		just col<N+1.  RY is not modified by the column loop (only LY is, by
-//		prune), so both bounds fold into colStop = min(RY,N+1), once per row.
+// (15)	The column loop has a single bound.  b starts at B+col+1 and both are
+//		advanced exactly once per pass (b in the loop tail or in prune, col in
+//		the loop header), so the former test (unspos)(b-B)<=N+1 is just col<N+1.
+//		RY is not changed inside the loop, so that bound and col<RY fold into
+//		colStop, computed once per row.  Similarly, bestScore-yDrop is kept in
+//		yThresh, which changes only when bestScore does.
 //
-// (16)	The boundary rule of note (12) can only fire when trimToPeak is false,
-//		and then only in the last row or in column N.  trimToPeak is constant
-//		for the call and row is constant for the row, so the whole test folds
-//		into one per-row threshold: col >= boundaryThresh.  Likewise
-//		bestScore-yDrop is recomputed in every cell although bestScore changes
-//		rarely, so it is maintained incrementally as yThresh.
+// (16)	For typical sequences, which of D and I is the better gap, and whether
+//		a newly opened gap beats an extended one, are close to coin flips.  As
+//		branches they are mispredicted often enough to dominate the cost of a
+//		cell, so they are written as conditional expressions, which compilers
+//		implement without branching.  Whether C can be improved is left as a
+//		branch;  when it can, most of the work for the cell is skipped.
+//
+// (17)	The boundary rule of note (12) applies only when trimToPeak is false,
+//		and then only to cells in the last row (row==M) or the last column
+//		(col==N).  trimToPeak doesn't change during the call, and row doesn't
+//		change during a row, so the three tests can be folded into one
+//		comparison, col>=boundaryThresh, with boundaryThresh set once per row:
+//		colStop if trimToPeak is true (col never reaches it, so the rule
+//		never applies), 0 in the last row (it applies in every column), and N
+//		otherwise (col never exceeds N, so col>=N means col==N).
+//
+//		Which form is faster depends on the compiler.  Measured on the same
+//		alignments, clang executes about 4.5% more instructions with the
+//		three tests than with the folded one, and gcc (with or without
+//		profile-guided optimization) runs 3 to 6% slower with the folded one.
+//		So the folded form is used only when compiling with clang.  Both forms
+//		test exactly the same condition.
 //
 //----------
 
@@ -3439,10 +3455,11 @@ static score ydrop_one_sided_align
 	unspos		prevLY;				// left column limit for previous row
 	sgnpos		NN;					// truncated right side bound, current row
 	unspos		npCol;				// last non-pruned cell in current row
-	unspos		colStop;			// == min(RY,N+1);  the column loop's only bound
-									// .. (see note (15))
-	unspos		boundaryThresh;		// col >= boundaryThresh <=> the note (12)
-									// .. boundary rule can fire in this cell
+	unspos		colStop;			// right bound of column loop (see note (15))
+#ifdef __clang__
+	unspos		boundaryThresh;		// col>=boundaryThresh <=> the boundary rule
+									// .. applies to this cell (see note (17))
+#endif // __clang__
 	unspos		end1, end2;			// end of optimal alignment
 	int			endIsBoundary;		// true => report boundaryScore instead of
 									//         .. bestScore
@@ -3455,7 +3472,9 @@ static score ydrop_one_sided_align
 	u8*			b;					// scans horizontal sequence
 	score		c, d, i;			// running scores for DP cells
 	score		cOpen, cNext, cTemp;// scratch values for cell scores
-	score		yThresh;			// == bestScore - yDrop, maintained incrementally
+	score		yThresh;			// bestScore - yDrop (see note (15))
+	score		cGap;				// the better of d and i
+	int			fromD;				// true => cGap is d;  false => it is i
 	activeseg*	active;				// list of segments that intersect the
 									// .. sweep row within the feasible region
 	galign*		alignList;
@@ -3515,7 +3534,8 @@ static score ydrop_one_sided_align
 		// limit yDropTail to the distance from the length of the sequence;
 		// this can increase the amount of memory needed;  the solution here is
 		// not completely sufficient;  "truncating alignment" reports are still
-		// likely
+		// likely;  since gapE no longer limits how far the first row and the
+		// row prolongations can reach, those are also limited by yDropTail
 
 		int maxYDropTail = 500*1000;
 		if (N < (unsigned int) maxYDropTail) yDropTail = N+1;
@@ -3599,7 +3619,7 @@ static score ydrop_one_sided_align
 
 	snoopAlgorithm_2;
 
-	for (col=1 ; (col<=N)&&(cTemp>=-yDrop) ; col++)
+	for (col=1 ; (col<=N)&&(cTemp>=-yDrop)&&(col<(unspos)yDropTail) ; col++)
 		{
 		dq->CC = cTemp = c;					// set C[0][col]
 		(dq++)->DD = c - gapOE;				// set D[1][col]
@@ -3620,7 +3640,7 @@ static score ydrop_one_sided_align
 
 	end1 = end2 = 0;
 	bestScore = 0;
-	yThresh   = bestScore - yDrop;	// (see note (16))
+	yThresh   = bestScore - yDrop;
 	boundaryScore = negInf;
 	endIsBoundary = false;
 
@@ -3697,16 +3717,13 @@ static score ydrop_one_sided_align
 		b = B + col + 1;	// (b scans horizontal sequence, one column ahead)
 		npCol = col;		// npCol records the last non-pruned position
 
-		// (speed) see note (15):  (b-B)==col+1 is a loop invariant, so BLASTZ's
-		// .. second bound (unspos)(b-B)<=N+1 is just col<N+1, and RY is not
-		// .. changed by the column loop -- fold both into one per-row bound.
-		// .. See note (16) for boundaryThresh:  the note (12) boundary rule can
-		// .. only fire when trimToPeak is false, and then only in the last row
-		// .. or in column N, all of which are constant across the row.
-		colStop = (RY < (unspos) (N+1))? RY : (unspos) (N+1);
-		if (trimToPeak)      boundaryThresh = colStop;    // (can never fire)
-		else if (row == M)   boundaryThresh = 0;          // (fires every cell)
-		else                 boundaryThresh = (unspos) N; // (only at col==N)
+		colStop = (RY < N+1)? RY : N+1;	// (see note (15))
+
+#ifdef __clang__
+		if      (trimToPeak) boundaryThresh = colStop;	// (see note (17))
+		else if (row == M)   boundaryThresh = 0;
+		else                 boundaryThresh = N;
+#endif // __clang__
 
 		i = negInf;			// 'set' I[row][col]
 		c = negInf;			// propose C[row][col]
@@ -3737,13 +3754,18 @@ static score ydrop_one_sided_align
 			if ((active != NULL) && (dp->mask == row))
 				{ snoopAlgorithm_5;  prune;  snoopAlgorithm_5B;  continue; }
 
-			if ((d > c) || (i > c))			// === we CAN improve C ===
+			// (see note (16) regarding the conditional expressions used here)
+
+			fromD = (d >= i);
+			cGap  = (d >= i)? d : i;
+
+			if (cGap > c)					// === we CAN improve C ===
 				{
 				// nota bene: both iExtend and dExtend are set here because
 				// the value of the C and I (or C and D) are equal, so traceback
 				// may as well take a gap extend into this cell
-				if (d >= i) { c = d;  link = cFromD | iExtend | dExtend; }
-				       else { c = i;  link = cFromI | iExtend | dExtend; }
+				c    = cGap;
+				link = (fromD? cFromD : cFromI) | iExtend | dExtend;
 				snoopAlgorithm_5;
 				if (c < yThresh)
 					{ prune;  snoopAlgorithm_5B;  continue; }
@@ -3776,18 +3798,24 @@ static score ydrop_one_sided_align
 					end1 = row;  end2 = col;  endIsBoundary = false;
 					snoopAlgorithm_5A;
 					}
-				if ((col >= boundaryThresh)		// (folds !trimToPeak and
-				      && (c >= boundaryScore))	// .. row==M || col==N)
+#ifdef __clang__
+				if ((col >= boundaryThresh)		// (see note (17))
+				      && (c >= boundaryScore))
+#else
+				if ((!trimToPeak)
+				      && (c >= boundaryScore)
+				      && ((row == M) || (col == N)))
+#endif // __clang__
 					{ boundaryScore = c;  end1 = row;  end2 = col;  endIsBoundary = true; }
 
 				cOpen = c - gapOE;
-				d -= gapE;					// set D[row+1][col]
-				if (cOpen > d) { dq->DD = cOpen;  link = cFromC; }
-				          else { dq->DD = d;      link = cFromC | dExtend; }
-
-				i -= gapE;					// 'set' I[row][col+1]
-				if (cOpen > i) i = cOpen;
-				          else link |= iExtend;
+				d -= gapE;
+				i -= gapE;
+				link   = cFromC
+				       | ((cOpen > d)? 0 : dExtend)
+				       | ((cOpen > i)? 0 : iExtend);
+				dq->DD = (cOpen > d)? cOpen : d;	// set D[row+1][col]
+				i      = (cOpen > i)? cOpen : i;	// 'set' I[row][col+1]
 				}
 
 			npCol = col;					// save as last non-pruned position
@@ -3816,6 +3844,8 @@ static score ydrop_one_sided_align
 
 		snoopAlgorithm_7A;
 		NN = ((rightSeg != NULL) && (R > 0))? (R-1) : ((sgnpos) N);
+		if (NN >= (sgnpos) (RY + yDropTail))	// (stay within tbNeeded;  this
+			NN = (sgnpos) (RY + yDropTail) - 1;	// .. only matters if gapE is 0)
 
 		if (RY > npCol+1)					// we hit ydrop prior to RY
 			{
@@ -4122,18 +4152,9 @@ static void align_left_right
 	mRightOfBottom = mLeftOfBottom = mRightOfTop   = mLeftOfTop = NULL;
 	bRightOfBottom = bRightOfTop   = bLeftOfBottom = bLeftOfTop = NULL;
 
-	// (speed) obi is ordered by increasing beginning point (see the argument
-	// .. comment above, and insert_align, which maintains it), so the scan can
-	// .. stop at the first alignment that begins past the end of m -- no later
-	// .. one can overlap m either, and they would all hit the continue below.
-	// .. That bounds a scan which was over every alignment found so far, a list
-	// .. that only grows.  The test belongs in the loop header, not as a break
-	// .. in the body: as a second loop exit it cost 2.4% on sparse input, where
-	// .. the list is short and the saving does not arise.  end1 is not sorted,
-	// .. so that half of the original test stays a continue.
-	for ( ; (obi!=NULL)&&(obi->pos1<=end1) ; obi=obi->next)
+	for ( ; obi!=NULL ; obi=obi->next)
 		{
-		if (obi->end1 < pos1)
+		if ((obi->pos1 > end1) || (obi->end1 < pos1))
 			continue;
 
 		// invariant: obi->pos1 <= end1   and   obi->end1 >= pos1

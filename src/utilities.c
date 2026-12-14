@@ -24,39 +24,54 @@
 #include <stdarg.h>				// standard C variable arg list stuff
 #include <limits.h>				// standard C value limit stuff
 #include <errno.h>				// standard C error number stuff
+#include <stdint.h>				// standard C fixed-width integer stuff
 #include "build_options.h"		// build options
+#if (defined __linux__)
+#include <sys/mman.h>			// madvise
+#endif // __linux__
 
 #define  utilities_owner		// (make this the owner of its globals)
-#if (defined __linux__)
-#include <sys/mman.h>			// madvise, MADV_HUGEPAGE
-#endif
 #include "utilities.h"			// interface to this module
 
 //----------
 //
-// hint_huge_pages--
-//	Ask the kernel to back a large allocation with 2 MB pages.  lastz's biggest
-//	arrays -- the seed position table (~100 MB here) and the sequences (50 MB
-//	each) -- are read at essentially random offsets, so on 4 KB pages nearly
-//	every access is also a dTLB miss and a page-table walk.  This is only a
-//	hint:  if transparent huge pages are disabled, or the range cannot be
-//	backed, the call is a no-op and nothing breaks.
+// advise_huge_pages--
+//	Tell the kernel that a large block of memory would be better backed by
+//	huge pages.
+//
+// The seed position table and the sequences are the largest blocks lastz
+// allocates, and the seed search reads them at essentially random offsets.
+// With ordinary 4 KB pages nearly every one of those reads also misses the
+// TLB, and has to wait for a page table walk;  a 2 MB page covers 512 times
+// as much memory per TLB entry.  On Linux, when transparent huge pages are
+// set to "madvise" (a common default), the kernel only uses huge pages for
+// memory that has been marked with MADV_HUGEPAGE.
+//
+// This is only advice.  If huge pages are disabled or unavailable, nothing
+// changes, and on other systems this does nothing at all.  Small blocks are
+// skipped, as are the partial huge pages at either end of a block, which may
+// be shared with other allocations.
 //
 //----------
 
-static void hint_huge_pages (void* p, size_t size)
+#define hugePageBytes   ((uintptr_t) 2*1024*1024)
+#define minAdviseBytes  ((size_t) 16*1024*1024)
+
+static void advise_huge_pages
+   (void*	p,
+	size_t	size)
 	{
 #if ((defined __linux__) && (defined MADV_HUGEPAGE))
 	uintptr_t	lo, hi;
 
-	if (size < (16*1024*1024)) return;	// (not worth it for small blocks)
+	if (size < minAdviseBytes) return;
 
-	lo = (((uintptr_t) p) + 0x1FFFFF) & ~(uintptr_t) 0x1FFFFF;
-	hi = (((uintptr_t) p) + size)     & ~(uintptr_t) 0x1FFFFF;
-	if (hi > lo) (void) madvise ((void*) lo, (size_t) (hi - lo), MADV_HUGEPAGE);
+	lo = (((uintptr_t) p) + hugePageBytes-1) & ~(hugePageBytes-1);
+	hi = (((uintptr_t) p) + size)            & ~(hugePageBytes-1);
+	if (hi > lo) (void) madvise ((void*) lo, (size_t) (hi-lo), MADV_HUGEPAGE);
 #else
 	(void) p;  (void) size;
-#endif
+#endif // __linux__ && MADV_HUGEPAGE
 	}
 
 //----------
@@ -258,8 +273,9 @@ int getc_or_die
 	{
 	int		ch;
 
-	// (speed) lastz is single threaded, so getc()'s per-character lock is pure
-	// .. overhead;  reading a 50 Mb FASTA takes 50 million of them
+	// (getc_unlocked avoids taking a lock for every character;  we only
+	// ever read a file from one thread)
+
 #if ((defined __GLIBC__) || (defined __APPLE__))
 	ch = getc_unlocked (f);
 #else
@@ -378,7 +394,7 @@ void* malloc_or_die
 			          ucommatize(size), id);
 		}
 
-	hint_huge_pages (p, size);
+	advise_huge_pages (p, size);
 	reportAlloc (id, p, size);
 
 	return p;
@@ -438,7 +454,7 @@ void* realloc_or_die
 			          ucommatize(size), id);
 		}
 
-	hint_huge_pages (p, size);
+	advise_huge_pages (p, size);
 	reportRealloc (id, _p, p, size);
 
 	return p;
