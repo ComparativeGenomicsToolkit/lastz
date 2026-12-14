@@ -131,6 +131,20 @@ typedef struct char3 { char s[4]; } char3;
 #define arg_dont_complain(arg) arg
 #endif // __GNUC__
 
+// macro to ask for memory we're about to read to be brought into the cache;
+// this is understood by gcc and clang, and does nothing for other compilers
+
+#ifdef __GNUC__
+#define prefetch_for_read(addr) __builtin_prefetch ((addr), 0, 3)
+#else
+#define prefetch_for_read(addr)
+#endif // __GNUC__
+
+// the size of a cache line on most current processors;  it's only used to aim
+// prefetches, so getting it wrong affects speed but not results
+
+#define cacheLineBytes 64
+
 // macro to convince gnu c compiler not to complain about intentional
 // fall-thrus in switch statements; see
 //   https://stackoverflow.com/questions/45349079/how-to-use-attribute-fallthrough-correctly-in-gcc

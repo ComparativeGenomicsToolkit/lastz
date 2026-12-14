@@ -474,6 +474,13 @@ static u64 private_hit_search (void)
 	unspos	pos2;
 	u32*	f1, *f2;
 	u64		basesHit = 0;
+	s32		wwNext;
+	u32		packedNext, probe;
+	u32*	f;
+	unspos	head;
+	unspos	adjStart;
+	u32		step;
+	const u8* v1;
 #if ((defined collect_stats) && (defined maxHitsPerColumn))
 	u64		prevRawHits, hitsInColumn;
 #endif // collect_stats && maxHitsPerColumn
@@ -518,6 +525,50 @@ static u64 private_hit_search (void)
 #if ((defined collect_stats) && (defined maxHitsPerColumn))
 			prevRawHits = seedSearchStats.rawSeedHits;
 #endif // collect_stats && maxHitsPerColumn
+
+			// ask for the position table entries for the next word (and for
+			// its transition variants), so that they are on their way from
+			// memory while we process this word;  the table is usually much
+			// larger than the cache, and successive words land all over it,
+			// so otherwise nearly every lookup would wait for memory
+
+			if (q+1 < qStop)
+				{
+				wwNext = upperCharToBits[q[1]];
+				if (wwNext >= 0)
+					{
+					packedNext = apply_seed (hitSeed, (w << 2) | wwNext);
+					prefetch_for_read (&pt->last[packedNext]);
+					if (hitSeed->withTrans >= 1)
+						for (f=hitSeed->transFlips ; *f!=0 ; f++)
+							prefetch_for_read (&pt->last[packedNext ^ (*f)]);
+					}
+				}
+
+			// read this word's position table entries (and those of its
+			// variants with one transition), which were asked for while we
+			// processed the previous word, and for each one that starts a
+			// chain of hits, ask for what the first hit will need:  the link
+			// to the next position in the chain, and sequence 1 where the hit
+			// ends;  most chains have only one position, so this is the
+			// prefetch that matters most
+
+			adjStart = pt->adjStart;
+			step     = pt->step;
+			v1       = seq1->v;
+			probe    = packed;
+			for (f=hitSeed->transFlips ; ; f++)
+				{
+				head = pt->last[probe];
+				if ((head != 0) && (head != noPreviousPos))
+					{
+					prefetch_for_read (&pt->prev[head]);
+					prefetch_for_read (v1 + adjStart + step*head);
+					}
+				if ((hitSeed->withTrans < 1) || (*f == 0)) break;
+				probe = packed ^ (*f);
+				}
+
 			debugSearchPos2_1;
 			basesHit += find_table_matches (packed, pos2);
 
@@ -814,8 +865,15 @@ static u64 find_table_matches
 	u32		seedLength, len1;
 	unspos	adjStart = pt->adjStart;
 	u32		step     = pt->step;
-	unspos	pos, pos1;
+	unspos	pos, pos1, nextPos;
 	u64		basesHit = 0;
+	const unspos*	prev = pt->prev;
+	const u8*		v1   = seq1->v;
+	const u8*		nextHit;
+
+	// (prev and v1 are copies of pt->prev and seq1->v;  the hit processor is
+	// called through a pointer, so the compiler can't tell that it leaves pt
+	// and seq1 alone, and would otherwise read them again after every hit)
 
 	seedLength = (unsigned) hitSeed->length;
 	len1       = seedLength-1;
@@ -829,9 +887,29 @@ static u64 find_table_matches
 		return 0;
 		}
 
-	for (pos=pt->last[packed2] ; pos!=noPreviousPos ; pos=pt->prev[pos])
+	for (pos=pt->last[packed2] ; pos!=noPreviousPos ; pos=nextPos)
 		{
-		pos1 = adjStart + step*pos;
+		// read the link to the next position in the chain now, rather than
+		// after processing this hit, and ask for what the next hit will need,
+		// so that it can arrive from memory while we process this one;  the
+		// table isn't modified during a search, so the link is the same
+		// whenever we read it
+
+		nextPos = prev[pos];
+		pos1    = adjStart + step*pos;
+		if (nextPos != noPreviousPos)
+			{
+			// the hit processor reads sequence 1 on both sides of where the
+			// hit ends, so we ask for the cache line before that point as
+			// well as the one holding it;  we also ask for the link after
+			// next, which we'll read at the start of the next step (its
+			// address depends on this one, so it can't be asked for sooner)
+
+			nextHit = v1 + adjStart + ((unspos) step) * nextPos;
+			prefetch_for_read (nextHit);
+			prefetch_for_read ((const u8*) ((size_t) nextHit - cacheLineBytes));
+			prefetch_for_read (&prev[nextPos]);
+			}
 
 #ifdef debugSearchPos2
 		if (pos2 == debugSearchPos2)
