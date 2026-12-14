@@ -2650,7 +2650,7 @@ static score xdrop_extend_seed_hit
 	unspos			oldDiagEnd, extent;
 	u32				hDiag;
 	u8*				s1, *s2, *stop, *leftStart, *rightStop, *rightBlock;
-	score			similarity, runScore, leftScore, rightScore;
+	score			similarity, runScore, leftScore, rightScore, dropScore;
 	int				adjustScore;
 #ifdef debugDiag
 	unspos			start2 = pos2 - length;
@@ -2728,7 +2728,12 @@ static score xdrop_extend_seed_hit
 	leftStart = s1;
 	runScore  = leftScore = 0;
 
-	while ((s1 > stop) && (runScore >= leftScore-xDrop))
+	// (dropScore is leftScore-xDrop, updated whenever leftScore changes, so
+	// that the loop test doesn't have to subtract for every base;  the same
+	// goes for rightScore in the extension to the right, below)
+
+	dropScore = -xDrop;
+	while ((s1 > stop) && (runScore >= dropScore))
 		{
 		snoopXDrop_Left;
 		runScore += scoring->sub[*(--s1)][*(--s2)];
@@ -2736,6 +2741,7 @@ static score xdrop_extend_seed_hit
 			{
 			leftStart = s1;
 			leftScore = runScore;
+			dropScore = runScore - xDrop;
 			}
 		}
 
@@ -2789,7 +2795,8 @@ static score xdrop_extend_seed_hit
 	rightStop = s1;
 	runScore = rightScore = 0;
 
-	while ((s1 < stop) && (runScore >= rightScore-xDrop))
+	dropScore = -xDrop;
+	while ((s1 < stop) && (runScore >= dropScore))
 		{
 		snoopXDrop_Right;
 		runScore += scoring->sub[*(s1++)][*(s2++)];
@@ -2797,6 +2804,7 @@ static score xdrop_extend_seed_hit
 			{
 			rightStop  = s1;
 			rightScore = runScore;
+			dropScore  = runScore - xDrop;
 			}
 		}
 	rightBlock = s1;
